@@ -1,146 +1,302 @@
 """
-OriginTrace AST & Syscall Correlation Engine
-Analyzes Python AST syntax trees to map runtime Falco eBPF kernel events
-(e.g., execve, openat, connect) directly to offending source code functions and lines.
+Map a Falco alert onto the Python call that most likely produced it.
+
+Category keywords are only a fallback when the alert has no syscall, process,
+or path fields. Among calls of that category, the correlator keeps the ones
+whose literal arguments agree with the alert's process name, command line,
+or file path, and returns the top-scoring line.
 """
 import ast
 import os
 import re
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from origintrace_core.resolver import WorkloadResolver
+
+SHELL_WRAPPERS = {"sh", "bash", "dash", "zsh", "ash", "busybox"}
+SHELL_FLAGS = {"-c", "-lc", "-l", "--login", "--"}
+SHELL_PROCS = SHELL_WRAPPERS | {"busybox"}
+
+COMMAND_SINKS = {
+    "os.system",
+    "os.popen",
+    "subprocess.run",
+    "subprocess.Popen",
+    "subprocess.call",
+    "subprocess.check_call",
+    "subprocess.check_output",
+}
+FILE_SINKS = {"open", "builtins.open", "os.open", "pathlib.Path.open"}
+NETWORK_SINKS = {
+    "requests.get",
+    "requests.post",
+    "requests.put",
+    "requests.request",
+    "httpx.get",
+    "httpx.post",
+    "urllib.request.urlopen",
+    "socket.create_connection",
+}
+DATABASE_SINKS = {"cursor.execute", "db.execute", "sqlite3.execute"}
+
+EXEC_EVENTS = {"execve", "execveat"}
+FILE_EVENTS = {"open", "openat", "openat2", "unlink", "unlinkat", "rename", "renameat"}
+NET_EVENTS = {"connect", "sendto", "sendmsg", "sendmmsg"}
+
 
 class SyscallASTVisitor(ast.NodeVisitor):
-    def __init__(self, filename: str):
+    def __init__(self, filename: str, source: str):
         self.filename = filename
-        self.findings = []
-        self.current_function = None
+        self.source_lines = source.splitlines()
+        self.findings: List[Dict[str, Any]] = []
+        self._function_stack: List[str] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
-        prev_func = self.current_function
-        self.current_function = node.name
-        self.generic_visit(node)
-        self.current_function = prev_func
+        self._visit_function(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
-        prev_func = self.current_function
-        self.current_function = node.name
+        self._visit_function(node)
+
+    def _visit_function(self, node):
+        self._function_stack.append(node.name)
         self.generic_visit(node)
-        self.current_function = prev_func
+        self._function_stack.pop()
 
     def visit_Call(self, node: ast.Call):
-        func_name = self._get_call_name(node.func)
-        
-        # Mapping dangerous sinks to potential syscall / Falco trigger categories
-        if func_name in ("os.system", "os.popen", "subprocess.run", "subprocess.Popen", "subprocess.call"):
+        func_name = _call_name(node.func)
+        category = _sink_category(func_name)
+        if category:
+            excerpt = ""
+            if 1 <= node.lineno <= len(self.source_lines):
+                excerpt = self.source_lines[node.lineno - 1].strip()
             self.findings.append({
-                "type": "command_execution",
+                "type": category,
                 "sink": func_name,
                 "line": node.lineno,
                 "col": node.col_offset,
-                "function": self.current_function or "<global>",
+                "end_line": getattr(node, "end_lineno", node.lineno),
+                "function": self._function_stack[-1] if self._function_stack else "<module>",
                 "file": self.filename,
-                "ast_node": ast.dump(node)
-            })
-        elif func_name in ("open", "builtins.open", "os.open"):
-            self.findings.append({
-                "type": "file_access",
-                "sink": func_name,
-                "line": node.lineno,
-                "col": node.col_offset,
-                "function": self.current_function or "<global>",
-                "file": self.filename,
-                "ast_node": ast.dump(node)
-            })
-        elif func_name in ("requests.get", "requests.post", "httpx.get", "httpx.post", "urllib.request.urlopen"):
-            self.findings.append({
-                "type": "network_outbound",
-                "sink": func_name,
-                "line": node.lineno,
-                "col": node.col_offset,
-                "function": self.current_function or "<global>",
-                "file": self.filename,
-                "ast_node": ast.dump(node)
-            })
-        elif func_name in ("cursor.execute", "db.execute", "sqlite3.execute"):
-            self.findings.append({
-                "type": "database_query",
-                "sink": func_name,
-                "line": node.lineno,
-                "col": node.col_offset,
-                "function": self.current_function or "<global>",
-                "file": self.filename,
-                "ast_node": ast.dump(node)
+                "source_excerpt": excerpt,
+                "argument_literals": _argument_literals(node),
             })
         self.generic_visit(node)
 
-    def _get_call_name(self, node) -> str:
-        if isinstance(node, ast.Name):
-            return node.id
-        elif isinstance(node, ast.Attribute):
-            value = self._get_call_name(node.value)
-            return f"{value}.{node.attr}" if value else node.attr
-        return ""
 
 class SyscallCorrelator:
-    def __init__(self, workspace_path: Optional[str] = None):
-        self.workspace_path = workspace_path or os.getcwd()
+    def __init__(self, workspace_path: Optional[str] = None, resolver: Optional[WorkloadResolver] = None):
+        self.workspace_path = os.path.abspath(workspace_path or os.getcwd())
+        self.resolver = resolver or WorkloadResolver(self.workspace_path)
 
     def correlate_falco_alert(self, falco_alert: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Correlates a Falco alert dictionary to the source code AST.
-        """
-        rule = falco_alert.get("rule", "")
-        output = falco_alert.get("output", "")
-        fields = falco_alert.get("output_fields", {})
-        cmdline = fields.get("proc.cmdline", output)
-        
-        # Determine relevant attack pattern
-        target_type = "command_execution"
-        if "file" in rule.lower() or "read" in rule.lower() or "tampering" in rule.lower():
-            target_type = "file_access"
-        elif "network" in rule.lower() or "connect" in rule.lower() or "reverse shell" in rule.lower():
-            target_type = "network_outbound"
+        alert = falco_alert or {}
+        fields = dict(alert.get("output_fields") or {})
+        resolved = self.resolver.resolve_source_target(fields)
+        categories = infer_categories(alert)
+        cmdline = str(fields.get("proc.cmdline") or alert.get("output") or "")
+        proc_name = os.path.basename(str(fields.get("proc.name") or ""))
+        path_values = [
+            str(fields.get(key))
+            for key in ("fd.name", "fs.path.name", "fd.directory")
+            if fields.get(key)
+        ]
+        primary_tokens, extra_tokens = command_tokens(cmdline)
 
-        matched_locations = []
-        for root, _, files in os.walk(self.workspace_path):
-            if any(p in root for p in [".git", "origintrace_core", "tests", ".pytest_cache", ".venv"]):
+        scored: List[Dict[str, Any]] = []
+        for path in resolved.get("candidate_source_files") or []:
+            if not str(path).endswith(".py"):
                 continue
-
-            for f in files:
-                if f.endswith(".py"):
-                    full_path = os.path.join(root, f)
-                    try:
-                        with open(full_path, "r", encoding="utf-8") as py_file:
-                            tree = ast.parse(py_file.read(), filename=full_path)
-                            visitor = SyscallASTVisitor(full_path)
-                            visitor.visit(tree)
-                            for finding in visitor.findings:
-                                if finding["type"] == target_type:
-                                    matched_locations.append(finding)
-                    except Exception:
-                        continue
-
-        if not matched_locations:
-            for root, _, files in os.walk(self.workspace_path):
-                if any(p in root for p in [".git", ".pytest_cache"]):
+            for finding in _scan_file(path):
+                if finding["type"] not in categories:
                     continue
-                for f in files:
-                    if f.endswith(".py"):
-                        full_path = os.path.join(root, f)
-                        try:
-                            with open(full_path, "r", encoding="utf-8") as py_file:
-                                tree = ast.parse(py_file.read(), filename=full_path)
-                                visitor = SyscallASTVisitor(full_path)
-                                visitor.visit(tree)
-                                for finding in visitor.findings:
-                                    if finding["type"] == target_type:
-                                        matched_locations.append(finding)
-                        except Exception:
-                            continue
+                score, reasons = _score_finding(
+                    finding, primary_tokens, extra_tokens, proc_name, path_values,
+                )
+                enriched = dict(finding)
+                enriched["match_score"] = score
+                enriched["match_reasons"] = reasons
+                scored.append(enriched)
 
+        scored.sort(key=lambda item: (-item["match_score"], item["file"], item["line"]))
+        positive = [item for item in scored if item["match_score"] > 0]
+        if not positive and resolved.get("resolution") == "pinned" and len(scored) == 1:
+            only = dict(scored[0])
+            only["match_score"] = 10
+            only["match_reasons"] = ["alert file path pinned a file with a single matching sink"]
+            positive = [only]
+
+        if positive:
+            top_score = positive[0]["match_score"]
+            matched = [item for item in positive if item["match_score"] == top_score]
+            if top_score >= 25:
+                confidence = "HIGH"
+            elif top_score >= 10:
+                confidence = "MEDIUM"
+            else:
+                confidence = "LOW"
+        else:
+            matched = []
+            confidence = "LOW"
+
+        best = matched[0] if matched else None
         return {
-            "falco_rule": rule,
-            "target_category": target_type,
+            "falco_rule": alert.get("rule", ""),
+            "target_category": categories[0] if categories else "",
+            "categories_considered": categories,
             "runtime_cmdline": cmdline,
-            "matched_ast_sinks": matched_locations,
-            "correlation_confidence": "HIGH" if matched_locations else "MEDIUM"
+            "process_name": proc_name,
+            "matched_ast_sinks": matched,
+            "best_match": best,
+            "ranked_candidates": positive[:10],
+            "category_match_count": len(scored),
+            "correlation_confidence": confidence,
+            "resolver": {
+                "resolution": resolved.get("resolution"),
+                "candidate_count": len(resolved.get("candidate_source_files") or []),
+                "reasons": resolved.get("reasons") or [],
+                "container_image": resolved.get("container_image") or "",
+                "container_name": resolved.get("container_name") or "",
+            },
         }
+
+
+def infer_categories(alert: Dict[str, Any]) -> List[str]:
+    """Prefer syscall, process, and path fields over words in the rule name."""
+    fields = alert.get("output_fields") or {}
+    event = str(fields.get("evt.type") or fields.get("syscall") or "").lower()
+    proc = os.path.basename(str(fields.get("proc.name") or "")).lower()
+    fd_name = str(fields.get("fd.name") or fields.get("fs.path.name") or "")
+    rule = str(alert.get("rule") or "").lower()
+    categories: List[str] = []
+
+    if event in EXEC_EVENTS:
+        categories.append("command_execution")
+    if event in FILE_EVENTS:
+        categories.append("file_access")
+    if event in NET_EVENTS or any(key in fields for key in ("fd.rip", "fd.sip")):
+        categories.append("network_outbound")
+
+    if not categories:
+        if proc in {"sh", "bash", "dash", "zsh", "ash", "nc", "ncat", "netcat", "curl", "wget", "ping"}:
+            categories.append("command_execution")
+        elif fd_name and not fd_name.startswith("socket:"):
+            categories.append("file_access")
+
+    if not categories:
+        if any(word in rule for word in ("shell", "exec", "command", "terminal", "process")):
+            categories.append("command_execution")
+        elif any(word in rule for word in ("file", "read", "tamper")):
+            categories.append("file_access")
+        elif any(word in rule for word in ("network", "connect", "outbound", "reverse shell")):
+            categories.append("network_outbound")
+
+    if not categories:
+        categories.append("command_execution")
+    return categories
+
+
+def command_tokens(cmdline: str) -> Tuple[List[str], List[str]]:
+    """Split a command line into primary tokens (len >= 3) and shorter extras."""
+    cleaned = re.sub(r"[;|&<>()`$]+", " ", cmdline or "")
+    parts = [part for part in cleaned.split() if part]
+    if parts and os.path.basename(parts[0]) in SHELL_WRAPPERS:
+        parts = parts[1:]
+        while parts and parts[0] in SHELL_FLAGS:
+            parts = parts[1:]
+    primary: List[str] = []
+    extra: List[str] = []
+    for token in parts:
+        if token.isdigit():
+            continue
+        if len(token) >= 3:
+            primary.append(token)
+        elif len(token) >= 2:
+            extra.append(token)
+    return primary, extra
+
+
+def _score_finding(
+    finding: Dict[str, Any],
+    primary_tokens: List[str],
+    extra_tokens: List[str],
+    proc_name: str,
+    path_values: List[str],
+) -> Tuple[int, List[str]]:
+    literals = _literal_token_set(finding.get("argument_literals") or [])
+    blob = "\n".join(finding.get("argument_literals") or [])
+    score = 0
+    reasons: List[str] = []
+
+    primary_hits = [token for token in primary_tokens if token in literals]
+    extra_hits = [token for token in extra_tokens if token in literals]
+    if primary_hits:
+        score += 25 + 10 * (len(primary_hits) - 1) + 10 * len(extra_hits)
+        shown = primary_hits + extra_hits
+        reasons.append(f"command tokens {shown} appear in the sink arguments")
+
+    proc = os.path.basename(proc_name or "")
+    if proc and proc.lower() not in SHELL_PROCS and proc in literals:
+        score += 20
+        reasons.append(f"process name {proc} appears in the sink arguments")
+
+    for raw in path_values:
+        if raw and raw in blob:
+            score += 40
+            reasons.append(f"alert path {raw} appears in the sink arguments")
+            break
+
+    return score, reasons
+
+
+def _literal_token_set(literals: List[str]) -> set:
+    tokens = set()
+    for literal in literals:
+        for token in re.findall(r"[A-Za-z0-9_./:-]+", literal):
+            tokens.add(token)
+    return tokens
+
+
+def _scan_file(path: str) -> List[Dict[str, Any]]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        tree = ast.parse(source, filename=path)
+    except (OSError, SyntaxError, UnicodeError):
+        return []
+    visitor = SyscallASTVisitor(path, source)
+    visitor.visit(tree)
+    return visitor.findings
+
+
+def _sink_category(func_name: str) -> Optional[str]:
+    if func_name in COMMAND_SINKS:
+        return "command_execution"
+    if func_name in FILE_SINKS:
+        return "file_access"
+    if func_name in NETWORK_SINKS:
+        return "network_outbound"
+    if func_name in DATABASE_SINKS:
+        return "database_query"
+    return None
+
+
+def _call_name(node) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        value = _call_name(node.value)
+        return f"{value}.{node.attr}" if value else node.attr
+    return ""
+
+
+def _argument_literals(node: ast.Call) -> List[str]:
+    literals: List[str] = []
+
+    class Collector(ast.NodeVisitor):
+        def visit_Constant(self, const: ast.Constant):
+            if isinstance(const.value, str):
+                literals.append(const.value)
+
+    for arg in list(node.args) + [keyword.value for keyword in node.keywords]:
+        Collector().visit(arg)
+    return literals

@@ -1,6 +1,7 @@
 import json
-import requests
 import os
+
+import httpx
 
 KIBANA_URL = "http://localhost:5601"
 HEADERS = {"kbn-xsrf": "true"}
@@ -223,7 +224,7 @@ def import_to_kibana():
     files = {
         'file': ('origintrace_dashboard.ndjson', ndjson_content.encode('utf-8'), 'application/ndjson')
     }
-    response = requests.post(url, headers=HEADERS, files=files)
+    response = httpx.post(url, headers=HEADERS, files=files, timeout=30.0)
     print(f"Kibana Import Status: {response.status_code}")
     print("Response Body:", json.dumps(response.json(), indent=2))
 

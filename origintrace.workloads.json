@@ -1,0 +1,11 @@
+{
+  "images": {
+    "ghcr.io/enterprise/data-gateway": ["sample_workload"]
+  },
+  "containers": {
+    "data-gateway": ["sample_workload"]
+  },
+  "pods": {
+    "data-gateway": ["sample_workload"]
+  }
+}
