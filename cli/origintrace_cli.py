@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
-OriginTrace Developer & SecOps CLI
-Inspect live correlated incidents, export SARIF reports, and trigger synthesis.
+OriginTrace CLI.
+
+`list` reads the receiver incident store. `correlate` runs the pipeline and
+prints the match, reachability score, and patch. `synthesize` also writes a
+Semgrep rule under security/semgrep/synthesized.
 """
 import sys
 import os
@@ -11,8 +14,7 @@ import json
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from origintrace_core.receiver import incident_store
-from origintrace_core.correlator import SyscallCorrelator
-from origintrace_core.synthesizer import SemgrepRuleSynthesizer
+from origintrace_core.pipeline import run_pipeline
 
 def main():
     parser = argparse.ArgumentParser(
@@ -42,15 +44,15 @@ def main():
         with open(args.alert_file, "r", encoding="utf-8") as f:
             alert = json.load(f)
 
-        correlator = SyscallCorrelator(os.getcwd())
-        correlation = correlator.correlate_falco_alert(alert)
-
+        result = run_pipeline(
+            alert,
+            workspace=os.getcwd(),
+            write_semgrep=(args.command == "synthesize"),
+        )
         if args.command == "correlate":
-            print(json.dumps(correlation, indent=2))
-        elif args.command == "synthesize":
-            synthesizer = SemgrepRuleSynthesizer()
-            res = synthesizer.synthesize_rule_from_correlation(correlation)
-            print(json.dumps(res, indent=2))
+            print(json.dumps(result, indent=2))
+        else:
+            print(json.dumps(result.get("synthesis"), indent=2))
 
     else:
         parser.print_help()

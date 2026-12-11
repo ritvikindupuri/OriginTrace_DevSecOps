@@ -2,9 +2,8 @@
 OriginTrace MCP Tool Implementations
 Exposes high-level security correlation tools to AI Coding Agents via standard JSON-RPC.
 """
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 import os
-import json
 from origintrace_core.receiver import incident_store
 from origintrace_core.correlator import SyscallCorrelator
 from origintrace_core.synthesizer import SemgrepRuleSynthesizer
@@ -18,21 +17,20 @@ def tool_query_runtime_incidents(limit: int = 10) -> Dict[str, Any]:
     }
 
 def tool_correlate_incident_to_code(incident_id: str, workspace_path: Optional[str] = None) -> Dict[str, Any]:
-    incidents = [inc for inc in incident_store.incidents if inc.get("incident_id") == incident_id]
+    incidents = [inc for inc in incident_store.list_incidents() if inc.get("incident_id") == incident_id]
     if not incidents:
         return {"error": f"Incident {incident_id} not found in store"}
     
     alert = incidents[0]
-    correlator = SyscallCorrelator(workspace_path or os.getcwd())
+    workspace = workspace_path or os.getcwd()
+    correlator = SyscallCorrelator(workspace)
     correlation_result = correlator.correlate_falco_alert(alert)
     
-    reachability_engine = ExploitReachabilityEngine()
+    reachability_engine = ExploitReachabilityEngine(workspace=workspace)
     reachability = {}
-    if correlation_result["matched_ast_sinks"]:
-        reachability = reachability_engine.calculate_reachability(
-            correlation_result["matched_ast_sinks"][0],
-            [alert]
-        )
+    best = correlation_result.get("best_match")
+    if best:
+        reachability = reachability_engine.calculate_reachability(best, [alert])
 
     return {
         "incident_id": incident_id,

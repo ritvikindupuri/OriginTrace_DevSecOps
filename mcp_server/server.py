@@ -1,6 +1,7 @@
 """
-AegisLoop FastMCP / JSON-RPC Server
-Enables AI coding assistants to invoke AegisLoop security tools directly via stdio.
+OriginTrace JSON-RPC stdio server.
+
+Implements tools/list and tools/call. It is not a full MCP handshake.
 """
 import sys
 import json

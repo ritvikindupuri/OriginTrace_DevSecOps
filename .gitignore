@@ -5,6 +5,7 @@ __pycache__/
 *.db
 .aegis_data/
 .origintrace_data/
+.origintrace_worktrees/
 .env
 .venv/
 env/

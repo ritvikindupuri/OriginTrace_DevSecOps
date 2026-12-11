@@ -1,3 +1,1 @@
-"""
-AegisLoop MCP Server Package
-"""
+"""OriginTrace JSON-RPC tool server."""
