@@ -232,4 +232,4 @@ Once connected, you can chat with your AI assistant using natural language promp
 
 ## Technical Documentation
 
-For the complete in-depth architectural breakdown, compiler AST visitor implementations, mathematical reachability formulations, and MCP schemas, read the **[Comprehensive Technical Documentation](docs/TECHNICAL_DOCUMENTATION.md)**.
+For the complete in-depth architectural breakdown, compiler AST visitor implementations, mathematical reachability formulations, and MCP schemas, read the **[Comprehensive Technical Documentation](docs/OriginTrace_Technical_Documentation.pdf)**.
