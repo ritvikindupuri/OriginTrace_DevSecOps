@@ -11,6 +11,7 @@
         "origintrace": {
           "properties": {
             "engine": { "type": "keyword" },
+            "incident_id": { "type": "keyword" },
             "reachability_score": { "type": "integer" },
             "reachability_verdict": { "type": "keyword" },
             "source_origin": {
