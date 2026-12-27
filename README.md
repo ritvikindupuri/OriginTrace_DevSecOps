@@ -114,7 +114,7 @@ python cli/origintrace_cli.py synthesize sample_alert.json
 
 ## Elasticsearch and Kibana
 
-`docker-compose.elk.yml` starts Elasticsearch, Kibana, and Logstash. Logstash listens for raw JSON on port 8080. It does not correlate alerts or read the incident store.
+`docker-compose.elk.yml` starts Elasticsearch 8.15, Kibana 8.15, and Logstash. Logstash listens for raw JSON on port 8080 and writes nested Falco fields into `origintrace-raw-alerts-*`. It does not correlate alerts, does not read the incident store, and does not write into the dashboard index `origintrace-events-*`.
 
 After the demo or another webhook has written incidents:
 
@@ -124,9 +124,15 @@ python kibana/import_saved_objects.py
 python kibana/seed_elasticsearch.py
 ```
 
-`seed_elasticsearch.py` and `refresh_live_data.py` index whatever is in the incident store (`ORIGINTRACE_DATA_DIR`, default `.origintrace_data`). `live_streamer.py` polls that directory and indexes incident ids it has not sent yet. The saved objects are a data view, a reachability terms chart, a priority terms chart, a saved search, and a dashboard. Counts in Kibana are the indexed incidents, not a fixed catalog.
+Wait until Kibana is available, then open `http://localhost:5601/app/dashboards#/view/origintrace-kibana-overview`.
 
-The screenshot in `assets/kibana_dashboard.png` is a picture of that dashboard layout. It is not a live export from this tree.
+`seed_elasticsearch.py`, `refresh_live_data.py`, and `live_streamer.py` apply the `origintrace-events-*` index template and upsert each incident by `origintrace.incident_id`. Rerunning a loader replaces the same document. An empty store indexes nothing. `refresh_live_data.py` does not rewrite the dashboard. The saved objects use Kibana's `index-pattern` type for the `origintrace-events-*` data view, a priority bar chart, a reachability donut, a saved search, and a dashboard. The donut groups incidents by the reachability verdict computed from the sink score. Counts in Kibana are the indexed incidents, not a fixed catalog.
+
+<p align="center">
+  <img src="./assets/kibana_dashboard.png" alt="OriginTrace Kibana dashboard showing a demo incident" width="950" />
+</p>
+
+The screenshot is the dashboard after `python demo_attack_to_patch.py --local-branch` and `python kibana/seed_elasticsearch.py`.
 
 ## Tests
 
@@ -134,7 +140,7 @@ The screenshot in `assets/kibana_dashboard.png` is a picture of that dashboard l
 python -m unittest discover -s tests -v
 ```
 
-The tests cover ranking, the resolver manifest, structural reachability, the webhook's call into correlation, patch generation and the local branch commit, the Kibana loaders, and the demo's observe-and-POST path.
+The tests cover ranking, the resolver manifest, structural reachability, the webhook's call into correlation, patch generation and the local branch commit, the Kibana loaders and saved objects, and the demo's observe-and-POST path.
 
 ## Limits
 
